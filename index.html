@@ -3033,8 +3033,9 @@ $('#import-file').addEventListener('change', (e) => {
 // {v:1, active, workoutId, title, updatedAt, restEnd, restLen, current,
 //  sets:[{i, ex, n, of, type, done, target, prev, actual, rest}]}
 //
-// The app owns everything except one thing: a set the widget has ticked. That goes widget → app; the rest goes
-// app → widget. Anyone who knows the address can write there, so only "done" and three numbers are ever read.
+// The app owns everything except two things: a set the widget has ticked, and one it has unticked on purpose
+// (undone: true, so an old copy never unticks anything). Those go widget → app; the rest goes app → widget.
+// Anyone who knows the address can write there, so only "done", "undone" and three numbers are ever read.
 // =====================================================================
 const WIDGET_POLL_MS = 3000;
 const widgetOn = () => Boolean(STORE_URL && BLOB_ID);
@@ -3070,7 +3071,7 @@ function widgetSnapshot() {
 
 // Firebase drops nulls and empty lists, so both sides are brought to the same shape before comparing.
 const widgetShape = (d) => JSON.stringify(d && [d.active, d.workoutId, d.title, d.restEnd || 0, d.restLen || 0, d.current, (Array.isArray(d.sets) ? d.sets : []).map((s) => [
-  s?.ex, s?.n, s?.of, s?.type, Boolean(s?.done), s?.rest, ...[s?.target, s?.prev, s?.actual].flatMap((v) => [v?.kg ?? null, v?.reps ?? null, v?.rir ?? null]),
+  s?.ex, s?.n, s?.of, s?.type, Boolean(s?.done), Boolean(s?.undone), s?.rest, ...[s?.target, s?.prev, s?.actual].flatMap((v) => [v?.kg ?? null, v?.reps ?? null, v?.rir ?? null]),
 ])]);
 
 // A set keeps its key if others are added or reordered: exercise, warm-up or not, number; "+" for a repeated exercise.
@@ -3097,9 +3098,10 @@ function applyWidgetTicks(doc) {
   const remote = Array.isArray(doc.sets) ? doc.sets.filter((s) => s && typeof s === 'object') : [];
   const known = link?.wid === active.wid ? link.done : [];
   const value = (v, max) => { const n = num(v); return n !== null && n >= 0 && n <= max ? n : null; };
-  let last = null, applied = 0;
+  let last = null, applied = 0, undone = 0;
   widgetKeys(remote).forEach((key, i) => {
     const hit = mine[myKeys.indexOf(key)];
+    if (hit?.s.done && remote[i].undone && !remote[i].done) { hit.s.done = false; undone++; return; }
     if (!remote[i].done || !hit || hit.s.done || known.includes(key)) return;
     const { s, ex } = hit, a = remote[i].actual || {};
     const kg = value(a.kg, 2000) ?? num(s.weight) ?? hint(s, 'weight');
@@ -3110,14 +3112,17 @@ function applyWidgetTicks(doc) {
     last = { ex, s };
     applied++;
   });
-  if (!last) return 0;
+  if (!last) {
+    if (undone) { stopRest(); toast('Serie deshecha desde el widget.'); }
+    return undone;
+  }
   const now = Date.now(), seconds = last.ex.rest_seconds || 120;
   const tickedAt = doc.updatedAt > now - 3600000 && doc.updatedAt <= now ? doc.updatedAt : now;
   const given = doc.restEnd !== (link?.restEnd || 0) && doc.restEnd > now - 600000 && doc.restEnd < now + 3600000;
   const end = given ? doc.restEnd : tickedAt + seconds * 1000;
   if (end > now - 600000) resumeRest(end, given && doc.restLen > 0 && doc.restLen <= 3600 ? doc.restLen : seconds);
   toast(applied > 1 ? `${applied} series marcadas desde el widget.` : `${last.ex.name}: serie marcada desde el widget.`);
-  return applied;
+  return applied + undone;
 }
 
 async function widgetFetch(method, { doc, etag } = {}) {
