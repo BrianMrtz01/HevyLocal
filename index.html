@@ -20,6 +20,9 @@
 const STORE_URL = 'https://mis-entrenos-69ab2-default-rtdb.europe-west1.firebasedatabase.app';
 // Id del entreno compartido. El widget usa la misma dirección: STORE_URL/entreno/BLOB_ID.json
 const BLOB_ID = '811d81e7bf7ffdd134a07233';
+// Servidor que avisa al acabar el descanso con el móvil bloqueado (servidor-avisos/) y su clave pública. Vacío = sin avisos.
+const PUSH_URL = 'https://entrenos-avisos.mis-entrenos-69ab2.workers.dev';
+const PUSH_KEY = 'BO1HDVSL2zfQwQOQwaKGUKYnY3LCQbDGSYWLCZlckviwuA8TRj4jL29RopP4tjP6PYWDGblrs6M3tb6IAsZ-fIQ';
 // Prefijo de los datos guardados en este navegador (localStorage).
 const STORAGE_PREFIX = 'entrenos.';
 </script>
@@ -1974,6 +1977,7 @@ function tickRest() {
   if (!rest.on) return;
   if (rest.over) return restOvertime();
   const left = (rest.end - Date.now()) / 1000;
+  if (left <= 2.5) syncAlert();
   if (left <= 0 && document.visibilityState === 'hidden') { clearInterval(rest.timer); return; } // se resuelve al volver
   if (left <= 0 && !rest.ended) {
     rest.ended = true;
@@ -3158,6 +3162,10 @@ VIEWS.tu = {
         <section class="sec"><h2 style="font-size:21px">Tus datos</h2>
           <div class="list">${row('y-out', 'out', 'Exportar todo')}<button type="button" class="lr" data-act="import">${ic('in', 21)}<span class="g">Importar datos</span></button></div>
           <p class="note">Tu historial está guardado solo en este móvil. Exporta una copia de vez en cuando.</p></section>
+        ${PUSH_URL ? `<section class="sec"><h2 style="font-size:21px">Aviso del descanso</h2>
+          ${alertsReady() ? `${seg('y-alert', [['off', 'Desactivado'], ['on', 'Activado']], alertSub ? 'on' : 'off', 'Aviso del descanso')}
+          <p class="note" id="y-alert-n" role="status">${alertSub ? 'Al acabar cada descanso te llega una notificación, también con el móvil bloqueado.' : 'Una notificación al acabar cada descanso, también con el móvil bloqueado. iOS te pedirá permiso.'}</p>
+          ${alertSub ? `<button type="button" class="btn w" id="y-alert-t">Probar el aviso</button>` : ''}` : '<p class="note">Para que te avise con el móvil bloqueado, abre la app desde el icono de la pantalla de inicio. Hace falta iOS 18.4 o posterior.</p>'}</section>` : ''}
         <section class="sec"><h2 style="font-size:21px">Widget del iPhone</h2>
           <p class="note">${widgetOn() ? `Lo que marques en el widget aparece aquí, y al revés, mientras la app está abierta.${sync.at ? ` Última sincronización: ${new Date(sync.at).toLocaleString('es-ES', { dateStyle: 'medium', timeStyle: 'short' })}.` : ''}` : 'Sin configurar: falta la dirección de Firebase (STORE_URL) al principio del archivo.'}</p></section>
         <section class="sec"><h2 style="font-size:21px">Aspecto</h2>${seg('y-theme', [['auto', 'Automático'], ['light', 'Claro'], ['dark', 'Oscuro']], local.get('theme', 'auto'), 'Aspecto')}</section>`,
@@ -3177,6 +3185,17 @@ VIEWS.tu = {
       }
       btn.disabled = false;
     };
+    wireSeg($('#y-alert', el), async (v) => {
+      if ((v === 'on') === Boolean(alertSub)) return;
+      try { await (v === 'on' ? alertsOn() : alertsOff()); } catch (e) { toast(alertError(e), true); }
+      VIEWS.tu.draw(el);
+    });
+    $('#y-alert-t', el)?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      await alertTest((text) => { const n = $('#y-alert-n'); if (n) n.textContent = text; });
+      btn.disabled = false;
+    });
     wireSeg($('#y-theme', el), (v) => { local.set('theme', v); applyTheme(v); });
   },
 };
@@ -3388,6 +3407,7 @@ function resumeRest(end, total) {
   startRest(total);
   rest.end = end;
   if (end <= Date.now() - 1500) restOvertime(); else tickRest();
+  alertChanged();
 }
 
 // Ticks made in the widget since the last agreement. Returns how many were applied.
@@ -3483,6 +3503,7 @@ function planWidgetSync(soon = false) {
 
 // Called on every change to the workout or the rest timer.
 function widgetChanged() {
+  alertChanged();
   if (active && !active.wid) active.wid = newId();
   if (!active && link && !link.closing) { link = { ...link, closing: true }; local.set('widgetLink', link); }
   if (sync.busy) sync.again = true; else planWidgetSync(true);
@@ -3496,6 +3517,90 @@ function setSyncState(text) {
 
 document.addEventListener('visibilitychange', () => widgetSync());
 window.addEventListener('online', () => widgetSync());
+
+// =====================================================================
+// aviso del descanso con el móvil bloqueado
+//
+// iOS detiene la página al bloquear el móvil. Por eso, al empezar un descanso, se manda su hora de fin a PUSH_URL y es
+// ese servidor quien envía la notificación. Con la app a la vista ya suena ella, así que el aviso se anula al final.
+// =====================================================================
+const alertsReady = () => Boolean(PUSH_URL && PUSH_KEY && window.pushManager);
+let alertSub = local.get('avisoSub'); // la suscripción de este móvil mientras los avisos están activados
+const alerts = { sent: '{"at":0}', seq: 0, timer: null, test: false };
+
+async function alertPost(job = {}) {
+  if (job.at !== undefined) job.seq = alerts.seq = Math.max(Date.now(), alerts.seq + 1);
+  const res = await fetch(`${PUSH_URL}/aviso`, { method: 'POST', keepalive: true, body: JSON.stringify({ sub: alertSub, ...job }) });
+  if (!res.ok) throw new Error(`servidor ${res.status}`);
+  return res.json();
+}
+function alertText() {
+  const next = rest.ex && active.exercises.includes(rest.ex) ? nextUp(rest.ex) : null;
+  if (!next) return { title: 'Descanso terminado', body: 'Ya puedes seguir.' };
+  const { ex, s } = next, val = (f) => num(s[f]) ?? hint(s, f), kg = val('weight'), reps = val('reps');
+  const load = [kg ? `${fmtW(kg)} kg` : '', reps ? (kg ? String(reps) : plural(reps, 'rep', 'reps')) : ''].filter(Boolean).join(' × ');
+  return { title: `¡Ya! ${ex.name}`.slice(0, 110), body: [load, setTitle_(ex, ex.sets.indexOf(s))].filter(Boolean).join(' · ') };
+}
+// Deja en el servidor lo que toca ahora: el aviso del descanso en marcha, o ninguno.
+async function syncAlert() {
+  clearTimeout(alerts.timer);
+  if (!alertSub || !alertsReady() || alerts.test) return;
+  const left = rest.end - Date.now(), seen = document.visibilityState === 'visible';
+  const live = active && rest.on && !rest.over;
+  if (live && !seen && left <= 300) return; // ya está saliendo: anularlo ahora lo perdería
+  const want = live && left > (seen ? 2500 : 300) ? { at: Math.round(rest.end), ...alertText() } : { at: 0 };
+  const key = JSON.stringify(want);
+  if (key === alerts.sent) return;
+  alerts.sent = key;
+  try { await alertPost(want); } catch {
+    if (alerts.sent !== key) return; // ya ha salido otro más nuevo
+    alerts.sent = '';
+    if (want.at) alerts.timer = setTimeout(syncAlert, 4000);
+  }
+}
+const alertChanged = () => { clearTimeout(alerts.timer); alerts.timer = setTimeout(syncAlert, 0); };
+document.addEventListener('visibilitychange', syncAlert);
+
+const alertError = (e) => (e?.name === 'NotAllowedError' ? 'iOS no ha dado permiso. Actívalo en Ajustes → Notificaciones → Entrenos y vuelve a probar.' : `No se pudieron activar los avisos (${e?.message || e?.name || 'error'}).`);
+async function alertsOn() {
+  const ask = () => window.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: Uint8Array.from(atob(PUSH_KEY.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0)) });
+  let sub;
+  try { sub = await ask(); } catch (e) {
+    if (e?.name !== 'InvalidStateError') throw e; // quedaba una suscripción de un servidor anterior
+    await (await window.pushManager.getSubscription())?.unsubscribe();
+    sub = await ask();
+  }
+  keepSub(sub);
+  syncAlert();
+}
+function keepSub(sub) {
+  const { endpoint, keys } = sub?.toJSON() || {};
+  alertSub = endpoint ? { endpoint, keys } : null;
+  local.set('avisoSub', alertSub);
+}
+async function alertsOff() {
+  try { await alertPost({ at: 0 }); } catch { /* sin conexión: al darse de baja tampoco llegará */ }
+  try { await (await window.pushManager.getSubscription())?.unsubscribe(); } catch { /* ya no existía */ }
+  keepSub(null);
+  alerts.sent = '{"at":0}';
+}
+// Manda uno de prueba y cuenta qué pasó con él.
+async function alertTest(say) {
+  if (rest.on) return say('Ahora hay un descanso en marcha: bloquea el móvil y te avisará al acabar.');
+  const at = Date.now() + 10000;
+  alerts.test = true;
+  try {
+    await alertPost({ at, title: '¡Ya! Aviso de prueba', body: 'Así te avisará al acabar cada descanso.' });
+    say('Bloquea el móvil: el aviso llega en 10 segundos.');
+    await new Promise((r) => setTimeout(r, 13000));
+    const { last } = await alertPost();
+    say(last?.at !== at ? 'El servidor aún no lo ha enviado. Prueba otra vez.' : last.status >= 200 && last.status < 300 ? 'Aviso enviado. Si no lo has visto, mira en Ajustes → Notificaciones → Entrenos y que no tengas un modo de concentración.' : `El aviso fue rechazado (${last.status || 'sin respuesta'}${last.why ? `: ${last.why}` : ''}).`);
+  } catch (e) {
+    say(`No se pudo contactar con el servidor de avisos (${e?.message || 'sin conexión'}).`);
+  }
+  alerts.test = false;
+  syncAlert();
+}
 
 // =====================================================================
 // arranque
@@ -3518,6 +3623,8 @@ window.addEventListener('online', () => widgetSync());
   if (active) openSession(false);
   if (active && link?.wid === active.wid && link.restEnd > Date.now() - 600000) resumeRest(link.restEnd, link.restLen);
   widgetSync();
+  // El permiso se puede quitar en Ajustes, y iOS a veces cambia la dirección: se comprueba en cada arranque.
+  if (alertSub && alertsReady()) window.pushManager.getSubscription().then((sub) => { keepSub(sub); alertChanged(); }).catch(() => {});
 })();
 </script>
 </body>
